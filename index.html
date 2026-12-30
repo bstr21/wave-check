@@ -60,7 +60,7 @@ main{padding:0 12px 28px;display:grid;gap:12px}
 #map{height:min(62vh,540px);min-height:380px;background:#d4e4ec}
 .leaflet-container{font:inherit}
 .leaflet-pane>canvas{position:absolute;left:0;top:0}
-.heat{filter:blur(3px);opacity:.78}
+.heat{filter:blur(1.5px);opacity:.78}
 .ctl{position:absolute;right:10px;z-index:800;display:grid;gap:8px}
 .ctl button{width:44px;height:44px;border-radius:50%;background:#fff;color:#12303f;box-shadow:0 2px 6px rgba(0,0,0,.35);font-size:20px;font-weight:600;display:grid;place-items:center}
 .ctl button.on{background:#2b2670;color:#fff}
@@ -517,14 +517,15 @@ function placeCanvases(){const p=MAP.containerPointToLayerPoint([0,0]);for(const
 function initMap(){
   if(!window.L){$('#map').innerHTML='<div class="mapmsg">地図ライブラリを読み込めませんでした。ネットワークを確認してください。</div>';return}
   MAP=L.map('map',{zoomControl:false,attributionControl:false,minZoom:8,maxZoom:13,zoomAnimation:false,maxBounds:[[34.0,138.0],[36.6,141.0]],maxBoundsViscosity:.7}).setView(MAP_CENTER,MAP_ZOOM);
-  baseLayer=L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png',{maxZoom:18,attribution:'地理院タイル'}).addTo(MAP);
+  baseLayer=L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png',{maxZoom:18,attribution:'地理院タイル',crossOrigin:true}).addTo(MAP);
   L.control.attribution({position:'topright',prefix:false}).addTo(MAP);
   MAP.createPane('fx').style.zIndex=450;MAP.getPane('fx').style.pointerEvents='none';
+  baseLayer.on('load',()=>{SEA=null;drawWave()});
   cvHeat=mkCanvas('heat');cvDash=mkCanvas('dash');cvFx=mkCanvas('fx');fxCtx=cvFx.getContext('2d');fitCanvases();
   markers=SPOTS.map((s,k)=>L.marker([s.lat,s.lon],{icon:L.divIcon({className:'',html:'',iconSize:[0,0]}),keyboard:false}).on('click',()=>selectSpot(k,false)).addTo(MAP));
   MAP.on('move',placeCanvases);
   MAP.on('movestart',()=>{cvHeat.style.visibility=cvDash.style.visibility='hidden'});
-  MAP.on('moveend resize',()=>{fitCanvases();seedAll();drawWave();MAP.getContainer().classList.toggle('z11',MAP.getZoom()>=11);cvHeat.style.visibility=cvDash.style.visibility='visible'});
+  MAP.on('moveend resize',()=>{SEA=null;fitCanvases();seedAll();drawWave();MAP.getContainer().classList.toggle('z11',MAP.getZoom()>=11);cvHeat.style.visibility=cvDash.style.visibility='visible'});
   MAP.getContainer().classList.toggle('z11',MAP.getZoom()>=11);
   seedAll();startFx();
 }
@@ -536,15 +537,39 @@ function updateMarkers(){
     markers[k].setZIndexOffset(isBest?1000:k===SPOT?500:0)});
 }
 // 波レイヤー
+// 波の格子は約15km間隔で、そのままだと色が岸の数km手前で切れる。
+// 陸側の格子点に隣の海の値を入れて岸まで延ばし、下地の地図が海の色の場所だけを塗る。
+let SEA=null;const coastCache=new WeakMap();
+function toCoast(A){ // 値の無い格子点を、隣り合う海の点の平均で1段だけ埋める
+  let out=coastCache.get(A);if(out)return out;
+  out=Float32Array.from(A);
+  for(let i=0;i<G.nlat;i++)for(let j=0;j<G.nlon;j++){const k=i*G.nlon+j;if(A[k]===A[k])continue;let s=0,n=0;
+    for(let a=Math.max(0,i-1);a<=Math.min(G.nlat-1,i+1);a++)for(let b=Math.max(0,j-1);b<=Math.min(G.nlon-1,j+1);b++){const v=A[a*G.nlon+b];if(v===v){s+=v;n++}}
+    if(n)out[k]=s/n}
+  coastCache.set(A,out);return out;
+}
+function seaMask(){ // 地理院タイルの海の色の画素だけを残したcanvas。タイルが読めない時とGoogleマップ表示では null
+  if(!MAP.hasLayer(baseLayer))return null;
+  const box=MAP.getContainer(),imgs=box.querySelectorAll('.leaflet-tile-pane img.leaflet-tile-loaded');if(!imgs.length)return null;
+  const s=MAP.getSize(),c=document.createElement('canvas');c.width=s.x;c.height=s.y;
+  const x=c.getContext('2d',{willReadFrequently:true}),m=box.getBoundingClientRect();
+  try{
+    for(const im of imgs){const r=im.getBoundingClientRect();x.drawImage(im,r.left-m.left,r.top-m.top,r.width,r.height)}
+    const px=x.getImageData(0,0,s.x,s.y),d=px.data;
+    for(let i=0;i<d.length;i+=4)d[i+3]=Math.abs(d[i]-190)<16&&Math.abs(d[i+1]-210)<16&&Math.abs(d[i+2]-255)<16?255:0;
+    x.putImageData(px,0,0);return c;
+  }catch(e){return null}
+}
 function drawWave(){
   if(!MAP||!G)return;
   const h=cvHeat.getContext('2d'),d=cvDash.getContext('2d'),s=MAP.getSize();h.clearRect(0,0,s.x,s.y);d.clearRect(0,0,s.x,s.y);
   if(LAYER!=='wave')return;
-  const gi=G.map[T];if(gi<0)return;const H=G.h[gi],D=G.d[gi],step=6;
+  const gi=G.map[T];if(gi<0)return;if(!SEA)SEA=seaMask();const H=SEA?toCoast(G.h[gi]):G.h[gi],D=G.d[gi],step=6;
   for(let y=0;y<s.y;y+=step)for(let x=0;x<s.x;x+=step){const ll=MAP.containerPointToLatLng([x+step/2,y+step/2]),v=sample(H,ll.lat,ll.lng);if(v!==v)continue;h.fillStyle=rgb(colorAt(WAVE_STOPS,v));h.fillRect(x,y,step,step)}
   d.strokeStyle='rgba(255,255,255,.85)';d.lineWidth=2;d.lineCap='round';
   for(let y=18;y<s.y;y+=38)for(let x=18;x<s.x;x+=38){const ll=MAP.containerPointToLatLng([x,y]);if(sample(H,ll.lat,ll.lng)!==sample(H,ll.lat,ll.lng))continue;
     const dir=nearVal(D,ll.lat,ll.lng);if(dir!==dir)continue;const b=(dir+180)*Math.PI/180,dx=Math.sin(b)*6,dy=-Math.cos(b)*6;d.beginPath();d.moveTo(x-dx,y-dy);d.lineTo(x+dx,y+dy);d.stroke()}
+  if(SEA)for(const c of[h,d]){c.globalCompositeOperation='destination-in';c.drawImage(SEA,0,0);c.globalCompositeOperation='source-over'}
 }
 // 風レイヤー（流れ）
 function seed(p){const s=MAP.getSize();p.x=Math.random()*s.x;p.y=Math.random()*s.y;p.age=0;p.life=50+Math.random()*90}
